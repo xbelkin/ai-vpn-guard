@@ -1,21 +1,28 @@
 #!/bin/bash
-# ai-vpn-guard — сторож: не даёт нейросетям работать без VPN (Happ, режим TUN) на macOS.
+# ai-vpn-guard — сторож: не даёт нейросетям работать без VPN на macOS.
+# Поддерживаемые VPN-приложения: Happ (режим TUN), VmVApp. Другие добавляются в VPN_TUNNELS.
 #
 # Приложения (Gemini, ChatGPT, Claude, Perplexity):
-#   запущено без VPN → ставится на паузу, открывается Happ, ждём VPN до WAIT_VPN секунд.
+#   запущено без VPN → ставится на паузу, открывается VPN-приложение, ждём VPN до WAIT_VPN секунд.
 #   VPN включился → приложение продолжает работу. Не включился → приложение закрывается.
 #   VPN выходит через запрещённую страну (RU/BY) → приложение закрывается.
+#   Трафик к сайтам нейросетей идёт мимо туннеля (исключения/раздельное туннелирование) → закрывается.
 # Браузеры (Opera Neon, Opera, Chrome, Safari):
 #   VPN выключен → вкладки с сайтами нейросетей закрываются.
 
 # ---------- настройки ----------
 APPS='/Applications/(Gemini|ChatGPT|Claude|Perplexity)\.app/Contents/'
 SITES="gemini.google.com chatgpt.com chat.openai.com claude.ai perplexity.ai aistudio.google.com notebooklm.google.com"
+CHECK_HOSTS="gemini.google.com chatgpt.com claude.ai"   # по ним проверяем, что трафик идёт в туннель
 BROWSERS=("Opera Neon" "Opera" "Google Chrome" "Safari")
 BAD_COUNTRIES="RU BY"   # страны выхода, через которые нейросетям нельзя
 WAIT_VPN=25             # сколько секунд ждать, пока включишь VPN
 TICK=0.5                # как часто проверять (секунды)
-VPN_APP="Happ"
+# VPN-приложения: "Имя приложения|путь к процессу туннеля". Первое установленное откроется при паузе.
+VPN_TUNNELS=(
+  "Happ|Happ.app/Contents/PlugIns/Tunnel.appex"
+  "VmVApp|VmVApp.app/Contents/PlugIns/VmVTunnel.appex"
+)
 LOG="$HOME/Library/Logs/ai-vpn-guard.log"
 PAUSE_FILE="$HOME/.ai-vpn-guard-pause"   # если файл есть — сторож ничего не делает
 # --------------------------------
@@ -29,10 +36,32 @@ notify() { # $1 заголовок, $2 текст
   osascript -e "display notification \"$2\" with title \"$1\" sound name \"Basso\"" >/dev/null 2>&1
 }
 
+vpn_name() { # имя VPN-приложения, чей туннель сейчас работает (пусто — ни одного)
+  local e
+  for e in "${VPN_TUNNELS[@]}"; do
+    pgrep -f "${e#*|}" >/dev/null && { echo "${e%%|*}"; return; }
+  done
+}
+
+vpn_app_to_open() { # первое установленное VPN-приложение
+  local e
+  for e in "${VPN_TUNNELS[@]}"; do
+    [ -d "/Applications/${e%%|*}.app" ] && { echo "${e%%|*}"; return; }
+  done
+}
+
 vpn_up() {
-  # Happ в режиме TUN: маршрут по умолчанию идёт через utun и процесс туннеля жив
-  route -n get default 2>/dev/null | grep -q 'interface: utun' &&
-    pgrep -f "${VPN_APP}.app/Contents/PlugIns/Tunnel.appex" >/dev/null
+  # маршрут по умолчанию идёт через utun и процесс туннеля одного из VPN-приложений жив
+  route -n get default 2>/dev/null | grep -q 'interface: utun' && [ -n "$(vpn_name)" ]
+}
+
+leaking_host() { # выводит сайт нейросети, трафик к которому идёт мимо туннеля
+  local h ip
+  for h in $CHECK_HOSTS; do
+    ip=$(dscacheutil -q host -a name "$h" 2>/dev/null | awk '/^ip_address:/{print $2; exit}')
+    [ -z "$ip" ] && continue
+    route -n get "$ip" 2>/dev/null | grep -q 'interface: utun' || { echo "$h"; return; }
+  done
 }
 
 exit_country() {
@@ -56,8 +85,9 @@ wait_for_vpn() {
   local names; names=$(app_names)
   pkill -STOP -f "$APPS"
   log "ПАУЗА: $names — VPN выключен, жду до ${WAIT_VPN} с"
-  notify "🛡 $names на паузе" "VPN выключен. Включи его в $VPN_APP — приложение продолжит само."
-  open -a "$VPN_APP" 2>/dev/null
+  local vapp; vapp=$(vpn_app_to_open)
+  notify "🛡 $names на паузе" "VPN выключен. Включи его${vapp:+ в $vapp} — приложение продолжит само."
+  [ -n "$vapp" ] && open -a "$vapp" 2>/dev/null
   local i=0 max=$((WAIT_VPN * 2))
   while [ $i -lt $max ]; do
     sleep 0.5; i=$((i + 1))
@@ -128,8 +158,11 @@ while true; do
       now=$(date +%s)
       if [ $((now - last_geo)) -ge 30 ]; then
         c=$(exit_country); last_geo=$now
+        leak=$(leaking_host)
         if [ -n "$c" ] && [[ " $BAD_COUNTRIES " == *" $c "* ]]; then
-          kill_apps "VPN выходит через $c"
+          kill_apps "VPN ($(vpn_name)) выходит через $c"
+        elif [ -n "$leak" ]; then
+          kill_apps "$leak идёт мимо VPN ($(vpn_name)) — проверь исключения"
         fi
       fi
     fi
