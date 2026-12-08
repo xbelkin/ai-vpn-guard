@@ -50,3 +50,7 @@ When no guarded app is running, the guard runs one `pgrep` every 0.5 s. Every 2 
 - The leak check sees exclusions made through the system route table. If a VPN sends some sites directly from inside its own core, the route still shows the tunnel; for that case there is the exit-country check.
 - The app is paused only after it has started, within 0.5 s. That is usually earlier than its first network request, but not guaranteed.
 - Browser tabs are closed only when the VPN is fully off. Website routing while the VPN is on is handled by the Happ routing profile.
+
+## License
+
+[MIT](LICENSE)
